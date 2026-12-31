@@ -1,6 +1,7 @@
 use super::presentation::{approval_waiting_text, request_telegram_approval};
 use super::support::{is_message_not_modified, session_title_is_present, telegram_retry_after};
 use super::*;
+use crate::render::prepare_reply;
 use crate::transcribe::transcribe_audio_file;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -322,14 +323,14 @@ async fn create_preview_sink_or_fail(
         }
     };
 
-    Ok(Arc::new(Mutex::new(LiveTurnSink::new_preview(
+    Ok(Arc::new(Mutex::new(LiveTurnSink::new_message(
         shared,
-        session,
+        session.key,
         turn_banner,
-        TelegramMessageRef {
+        vec![TelegramMessageRef {
             chat_id: session.key.chat_id,
             message_id: placeholder.message_id,
-        },
+        }],
     ))))
 }
 
@@ -583,17 +584,27 @@ struct LiveTurnSink {
     edit_backoff_until: Option<Instant>,
 }
 
+pub(super) async fn send_cached_reply(
+    shared: Arc<AppShared>,
+    session_key: SessionKey,
+    text: String,
+) -> Result<()> {
+    let mut sink = LiveTurnSink::new_message(shared, session_key, None, Vec::new());
+    sink.pending_text = text;
+    sink.finish(None).await
+}
+
 impl LiveTurnSink {
-    fn new_preview(
+    fn new_message(
         shared: Arc<AppShared>,
-        session: &crate::models::SessionRecord,
+        session_key: SessionKey,
         limits_inline: Option<String>,
-        placeholder: TelegramMessageRef,
+        messages: Vec<TelegramMessageRef>,
     ) -> Self {
         Self {
             shared,
-            session_key: session.key,
-            messages: vec![placeholder],
+            session_key,
+            messages,
             draft_id: None,
             guest_inline_message_id: None,
             limits_inline,
@@ -729,18 +740,27 @@ impl LiveTurnSink {
             return Ok(());
         }
 
+        let reply = prepare_reply(&visible_text);
         if self.guest_inline_message_id.is_some() {
-            return self.flush_guest(force, &visible_text).await;
+            return self.flush_guest(force, &reply.fallback).await;
         }
         if self.draft_id.is_some() && !force {
-            return self.flush_draft(&visible_text).await;
+            return self.flush_draft(&reply.fallback).await;
+        }
+
+        if let Some(markdown) = reply.rich_markdown.filter(|_| force) {
+            if self.try_rich_reply(markdown).await? {
+                self.last_flushed_text = visible_text;
+                self.last_flush_at = Instant::now();
+                return Ok(());
+            }
         }
 
         let chunks = if force {
-            split_text(&visible_text, self.shared.config.max_text_chunk)
+            split_text(&reply.fallback, self.shared.config.max_text_chunk)
         } else {
             vec![truncate_for_live_update(
-                &visible_text,
+                &reply.fallback,
                 self.shared.config.max_text_chunk,
             )]
         };
@@ -795,6 +815,57 @@ impl LiveTurnSink {
         self.last_flushed_text = visible_text;
         self.last_flush_at = Instant::now();
         Ok(())
+    }
+
+    /// Only a definite API rejection permits a second send in the old format.
+    /// Retrying an edit of our placeholder is safe even if the response was lost.
+    async fn try_rich_reply(&mut self, markdown: &str) -> Result<bool> {
+        let chat_id = self.session_key.chat_id;
+        let thread_id = Some(self.session_key.thread_id).filter(|id| *id != 0);
+        let existing = self.messages.first().map(|message| message.message_id);
+        let mut retries = 0;
+        loop {
+            let result = self
+                .shared
+                .telegram
+                .write_rich_message(chat_id, thread_id, existing, markdown)
+                .await;
+            match result {
+                Ok(message) => {
+                    if existing.is_none() {
+                        self.messages.push(TelegramMessageRef {
+                            chat_id,
+                            message_id: message.message_id,
+                        });
+                    }
+                    return Ok(true);
+                }
+                Err(error) if existing.is_some() && is_message_not_modified(&error) => {
+                    return Ok(true);
+                }
+                Err(error) if retries < 2 && telegram_retry_after(&error).is_some() => {
+                    // post_outbound already applied Telegram's retry_after to the limiter.
+                    retries += 1;
+                }
+                Err(error)
+                    if retries < 2
+                        && existing.is_some()
+                        && crate::telegram::is_transient_error(&error) =>
+                {
+                    retries += 1;
+                    sleep(Duration::from_secs(3)).await;
+                }
+                Err(error)
+                    if error.downcast_ref::<TelegramError>().is_some_and(|e| {
+                        e.retry_after.is_none() && matches!(e.status.as_u16(), 400 | 404)
+                    }) =>
+                {
+                    tracing::debug!("Rich message rejected, using standard Telegram formatting");
+                    return Ok(false);
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     fn min_flush_interval(&self) -> Duration {
@@ -1742,14 +1813,14 @@ mod tests {
             codex_login_backoff_until: Mutex::new(None),
             shutdown: CancellationToken::new(),
         });
-        LiveTurnSink::new_preview(
+        LiveTurnSink::new_message(
             shared,
-            &session,
+            session.key,
             None,
-            TelegramMessageRef {
+            vec![TelegramMessageRef {
                 chat_id: 1,
                 message_id: 7,
-            },
+            }],
         )
     }
 
@@ -1796,6 +1867,80 @@ mod tests {
             requests
         });
         (base, server)
+    }
+
+    const REPORT: &str = "## Отчёт\n\n| Дата | Чат | Попыток |\n|---|---|---:|\n| 12.10 | [Проект](https://example.org) | 1 |";
+
+    fn body(request: &str) -> serde_json::Value {
+        serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap()
+    }
+
+    #[tokio::test]
+    async fn final_table_updates_the_preview_in_one_rich_message() {
+        let (base, server) = edit_server(vec![200]).await;
+        let directory = tempfile::tempdir().unwrap();
+        let mut sink = preview_sink(base, directory.path());
+        sink.pending_text = format!("{REPORT}\n{}", "| 13.10 | Данные | 2 |\n".repeat(180));
+        sink.finish(None).await.unwrap();
+        let requests = server.await.unwrap();
+        assert!(requests[0].starts_with("POST /botTEST_TOKEN/editMessageText "));
+        let payload = body(&requests[0]);
+        assert_eq!(payload["message_id"], 7);
+        assert_eq!(payload["rich_message"]["markdown"], sink.pending_text);
+        assert!(payload.get("text").is_none() && payload.get("parse_mode").is_none());
+    }
+
+    #[tokio::test]
+    async fn rich_send_preserves_topic_and_falls_back_to_labelled_rows() {
+        let (base, server) = edit_server(vec![404, 200]).await;
+        let directory = tempfile::tempdir().unwrap();
+        let sink = preview_sink(base, directory.path());
+        send_cached_reply(sink.shared, SessionKey::new(1, Some(123)), REPORT.into())
+            .await
+            .unwrap();
+        let requests = server.await.unwrap();
+        assert!(requests[0].starts_with("POST /botTEST_TOKEN/sendRichMessage "));
+        assert_eq!(body(&requests[0])["rich_message"]["markdown"], REPORT);
+        assert!(requests[1].starts_with("POST /botTEST_TOKEN/sendMessage "));
+        for request in &requests {
+            assert_eq!(body(request)["message_thread_id"], 123);
+        }
+        let fallback = body(&requests[1]);
+        let text = fallback["text"].as_str().unwrap();
+        assert!(text.contains("Попыток") && text.contains("<a href="));
+        assert!(!text.contains('|'));
+    }
+
+    #[tokio::test]
+    async fn rich_rejection_edits_the_same_message_with_readable_text() {
+        let (base, server) = edit_server(vec![400, 200]).await;
+        let directory = tempfile::tempdir().unwrap();
+        let mut sink = preview_sink(base, directory.path());
+        sink.pending_text = REPORT.into();
+        sink.finish(None).await.unwrap();
+        let requests = server.await.unwrap();
+        assert!(requests.iter().all(|r| body(r)["message_id"] == 7));
+        assert!(
+            body(&requests[1])["text"]
+                .as_str()
+                .unwrap()
+                .contains("Попыток — 1")
+        );
+    }
+
+    #[tokio::test]
+    async fn uncertain_rich_send_does_not_try_a_second_format() {
+        let (base, server) = edit_server(vec![503]).await;
+        let directory = tempfile::tempdir().unwrap();
+        let sink = preview_sink(base, directory.path());
+        let err = send_cached_reply(sink.shared, sink.session_key, REPORT.into())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<TelegramError>().unwrap().status.as_u16(),
+            503
+        );
+        assert!(server.await.unwrap()[0].starts_with("POST /botTEST_TOKEN/sendRichMessage "));
     }
 
     #[tokio::test]
