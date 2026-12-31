@@ -58,6 +58,7 @@ No webhook infrastructure. No browser dependency. No cloud relay between Telegra
 - Polls Telegram Bot API via `getUpdates`.
 - Maintains one logical session per Telegram chat/topic pair.
 - Queues turns per session and streams progress with private chat drafts or in-place Telegram message edits.
+- Uses [Telegram Rich Messages](https://core.telegram.org/bots/api#rich-messages) for structured final replies and `/copy`. Tables, headings, lists and quotes can stay together in one message up to 32,768 characters. Previews and standard text fallbacks show table rows as labelled lists. Code examples stay literal.
 - Queues outbound Telegram deliveries per chat, applies a safer group/topic send cadence, and backs off when Telegram returns `retry_after`.
 - Supports `/new`, `/environments`, `/sessions`, `/use`, `/history`, `/status`, `/clear`, `/stop`, `/retry`, `/fast`, and per-session runtime settings.
 - Can bind a Telegram topic to an existing Codex thread by thread id or `latest`.
@@ -308,7 +309,7 @@ Telecodex will start `codex login --device-auth`, send a clickable `auth.openai.
 ### Telegram
 
 - `telegram.bot_token` or `telegram.bot_token_env` must be configured.
-- `telegram.use_message_drafts = true` enables `sendMessageDraft` previews for private chats; final replies are still sent as normal messages.
+- `telegram.use_message_drafts = true` enables temporary `sendMessageDraft` previews for private chats. Final replies are sent separately via `sendMessage` or `sendRichMessage`.
 - Group and topic previews use throttled `editMessageText` updates, and outbound Telegram deliveries are paced per chat to avoid Bot API rate limits.
 - `telegram.primary_forum_chat_id` is used by `/topic` to create topics in one dedicated forum.
 - `telegram.auto_create_topics = false` keeps environment import manual; set it to `true` to auto-create missing forum topics from history.

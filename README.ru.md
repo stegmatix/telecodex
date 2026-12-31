@@ -58,6 +58,7 @@
 - Поллит Telegram Bot API через `getUpdates`.
 - Держит одну логическую сессию на пару chat/topic.
 - Ставит ходы в очередь по сессии и стримит прогресс через drafts в приватных чатах или редактирование Telegram-сообщений.
+- Использует [Telegram Rich Messages](https://core.telegram.org/bots/api#rich-messages) для итоговых ответов с таблицами, заголовками, списками и цитатами, в том числе по команде `/copy`. В одно сообщение помещается до 32 768 символов. В превью и при отказе API строки таблицы отображаются списком с подписями полей. Примеры кода сохраняют исходный вид.
 - Ставит исходящие Telegram-доставки в очередь по chat_id, использует более безопасный темп для групп/topic'ов и делает backoff при Telegram `retry_after`.
 - Поддерживает `/new`, `/environments`, `/sessions`, `/use`, `/history`, `/status`, `/clear`, `/stop`, `/retry`, `/fast` и настройки рантайма на уровне сессии.
 - Может привязать Telegram topic к существующему Codex thread по id или `latest`.
@@ -295,7 +296,7 @@ Telecodex запустит `codex login --device-auth`, пришлёт клик�
 ### Telegram
 
 - `telegram.bot_token` или `telegram.bot_token_env` должны быть заданы.
-- `telegram.use_message_drafts = true` включает превью через `sendMessageDraft` в приватных чатах; финальный ответ всё равно отправляется обычным сообщением.
+- `telegram.use_message_drafts = true` включает временное превью через `sendMessageDraft` в приватных чатах. Итоговый ответ отправляется отдельно через `sendMessage` или `sendRichMessage`.
 - В группах и topic'ах превью обновляются через `editMessageText` с ограничением частоты, а исходящие Telegram-доставки ограничиваются по chat_id, чтобы не упираться в лимиты Bot API.
 - `telegram.primary_forum_chat_id` используется командой `/topic`, чтобы создавать topic'и в одном выделенном форуме.
 - `telegram.auto_create_topics = false` оставляет импорт окружений ручным; поставь `true`, если хочешь автосоздание недостающих topic'ов из истории.

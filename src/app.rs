@@ -1514,8 +1514,7 @@ impl App {
                 }
                 BridgeCommand::Copy => {
                     if let Some(text) = self.shared.store.last_assistant_text(session_key)? {
-                        self.send_status(message.chat.id, message.message_thread_id, &text)
-                            .await?;
+                        send_cached_reply(self.shared.clone(), session_key, text).await?;
                     } else {
                         self.send_status(
                             message.chat.id,

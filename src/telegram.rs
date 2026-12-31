@@ -81,6 +81,29 @@ impl TelegramClient {
             .await
     }
 
+    pub async fn write_rich_message(
+        &self,
+        chat_id: i64,
+        thread_id: Option<i64>,
+        message_id: Option<i64>,
+        markdown: &str,
+    ) -> Result<Message> {
+        let mut payload = serde_json::json!({
+            "chat_id": chat_id,
+            "rich_message": { "markdown": markdown },
+        });
+        let method = if let Some(id) = message_id {
+            payload["message_id"] = id.into();
+            "editMessageText"
+        } else {
+            if let Some(id) = thread_id {
+                payload["message_thread_id"] = id.into();
+            }
+            "sendRichMessage"
+        };
+        self.post_outbound(chat_id, method, Some(&payload)).await
+    }
+
     pub async fn send_chat_action(
         &self,
         chat_id: i64,
